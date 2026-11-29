@@ -32,15 +32,16 @@ from sqlalchemy.engine import Engine
 
 from backend import security
 
-SUPPORT_EMAIL = os.environ.get('SUPPORT_EMAIL', 'bjtmusic12@gmail.com')
+SUPPORT_EMAIL = os.environ.get('SUPPORT_EMAIL', 'contact@apolloaiglobalcompany.com')
 TRIAL_DAYS = 90
 SESSION_COOKIE = 'mr_user'
 SESSION_TTL = 7 * 24 * 3600
+RESET_TTL = 1800  # 30 minutes
 
 DEFAULT_STRIPE_LINKS = {
     'starter': 'https://buy.stripe.com/test_aFa6ozfXtgX3e7LbSvcjS0s',
-    'professional': 'https://buy.stripe.com/test_14AeV56mT229gfT9KncjS0t',
-    'enterprise': 'https://buy.stripe.com/test_aFa00bh1x0Y57JncWzcjS0u',
+    'professional': 'https://buy.stripe.com/aFa9AL7dsfWt7D16ce2oE1l',
+    'enterprise': 'https://buy.stripe.com/fZu9AL41g9y57D1bwy2oE1k',
 }
 
 PLANS = [
@@ -53,13 +54,16 @@ PLANS = [
      'tagline': 'Growing clinics that want recovery on autopilot',
      'checkout_url': DEFAULT_STRIPE_LINKS['professional'],
      'features': ['Up to 3 clinic locations', 'Up to 1,000 active denials', 'Everything in Starter',
-                  'Remittance AI: X12 835 + EOB import', 'Evidence Gap Radar & win-probability scoring',
-                  '12-week cash forecast & prevention playbooks', 'Batch appeals & batch status',
+                  'Remittance AI: X12 835 + EOB import', 'Pre-Submission X12 837P Claim Scrubber & NCCI edits',
+                  'Evidence Gap Radar & Physician P2P Call Briefs',
+                  'Monte Carlo 12-week cash forecast & CFO What-If simulator', 'Batch appeals & batch status',
                   'Priority support (1 business day)']},
     {'id': 'enterprise', 'name': 'Enterprise', 'price_usd': 499, 'tagline': 'Groups, billing companies & hospitals',
      'checkout_url': DEFAULT_STRIPE_LINKS['enterprise'],
      'features': ['Unlimited locations & denials', 'Everything in Professional',
-                  'Post-quantum (ML-DSA) audit attestation', 'Role-based API keys & tamper-evident audit chain',
+                  'Post-quantum (ML-DSA-65) signed appeal packets & audit attestation',
+                  'CMS LCD/NCD Policy Knowledge Graph & Statutory Prompt-Pay calculator',
+                  'Role-based API keys & tamper-evident SHA-256 audit chain',
                   'Dedicated onboarding & payer playbooks', '4-hour support SLA', 'Custom contract & invoicing']},
 ]
 PLAN_IDS = {p['id'] for p in PLANS}
@@ -81,6 +85,11 @@ user_sessions = Table('user_sessions', _meta,
                       Column('sid_hash', String(64), primary_key=True),
                       Column('user_id', Integer, nullable=False, index=True),
                       Column('exp', Integer, nullable=False))
+password_resets = Table('password_resets', _meta,
+                        Column('token_hash', String(64), primary_key=True),
+                        Column('user_id', Integer, nullable=False, index=True),
+                        Column('exp', Integer, nullable=False),
+                        Column('used', Integer, default=0, nullable=False))
 enquiries = Table('enquiries', _meta,
                   Column('id', Integer, primary_key=True),
                   Column('created_at', String(40), nullable=False),
@@ -219,6 +228,16 @@ class SigninInput(BaseModel):
     password: Optional[str] = Field(default='', max_length=200)
 
 
+class ForgotPasswordInput(BaseModel):
+    email: str = Field(max_length=254)
+
+
+class ResetPasswordInput(BaseModel):
+    token: str = Field(min_length=16, max_length=256)
+    new_password: str = Field(min_length=1, max_length=200)
+    confirm_password: str = Field(min_length=1, max_length=200)
+
+
 class PlanInput(BaseModel):
     plan: str
 
@@ -351,6 +370,103 @@ def signout(request: Request, response: Response):
     return {'ok': True}
 
 
+@router.post('/api/auth/forgot-password')
+def forgot_password(payload: ForgotPasswordInput, request: Request):
+    """Generate a single-use 30-minute password reset link for a registered email."""
+    ip = _ip(request)
+    if limiter.blocked(f'pw-reset:{ip}', limit=8, window=900):
+        raise HTTPException(429, 'Too many reset requests. Please wait a few minutes and try again.')
+    limiter.record(f'pw-reset:{ip}')
+
+    email = norm_email(payload.email)
+    if not EMAIL_RE.match(email):
+        raise HTTPException(422, 'Enter a valid registered e-mail address.')
+
+    with _engine.connect() as c:
+        row = c.execute(select(users).where(users.c.email == email)).mappings().first()
+
+    smtp_configured = bool(os.environ.get('SMTP_HOST'))
+    reset_url = None
+    if row:
+        token = secrets.token_urlsafe(32)
+        exp = int(time.time()) + RESET_TTL
+        with _engine.begin() as c:
+            c.execute(delete(password_resets).where(
+                (password_resets.c.user_id == row['id']) | (password_resets.c.exp < int(time.time()))
+            ))
+            c.execute(insert(password_resets).values(
+                token_hash=_h(token), user_id=row['id'], exp=exp, used=0
+            ))
+        proto = request.headers.get('x-forwarded-proto') or request.url.scheme or 'https'
+        host = request.headers.get('host') or request.url.netloc or 'ai-insurance-denial-recovery.vercel.app'
+        reset_url = f'{proto}://{host}/reset-password?token={token}'
+        if smtp_configured:
+            _send_email(
+                to_addr=email,
+                subject='Reset your MedRecover AI password',
+                body=(
+                    f'Hello {row.get("name") or "there"},\n\n'
+                    f'We received a request to update the password for your MedRecover AI account ({email}).\n'
+                    f'Use the secure single-use link below within 30 minutes:\n\n'
+                    f'{reset_url}\n\n'
+                    f'If you did not request this, you can safely ignore this email or contact {SUPPORT_EMAIL}.\n'
+                ),
+            )
+
+    resp: Dict[str, object] = {
+        'ok': True,
+        'emailed': smtp_configured and bool(row),
+        'support_email': SUPPORT_EMAIL,
+        'message': (
+            f'If {email} is registered, a password reset link has been sent. '
+            f'Need help? Contact {SUPPORT_EMAIL}.'
+        ),
+    }
+    # When SMTP is not configured (demo/self-hosted without mail relay), surface the direct reset URL
+    # so the registered user can immediately complete the password update flow.
+    if not smtp_configured and reset_url:
+        resp['reset_url'] = reset_url
+        resp['message'] = (
+            f'Password reset link generated for {email} (valid 30 minutes). '
+            f'Click the link below to set your new password.'
+        )
+    return resp
+
+
+@router.post('/api/auth/reset-password')
+def reset_password(payload: ResetPasswordInput, request: Request):
+    """Validate single-use reset token, enforce matching strong password, and invalidate old sessions."""
+    ip = _ip(request)
+    if limiter.blocked(f'pw-reset-confirm:{ip}', limit=12, window=900):
+        raise HTTPException(429, 'Too many attempts. Please wait and try again.')
+    limiter.record(f'pw-reset-confirm:{ip}')
+
+    if payload.new_password != payload.confirm_password:
+        raise HTTPException(422, 'New password and confirmation password do not match.')
+
+    now_ts = int(time.time())
+    th = _h(payload.token.strip())
+    with _engine.connect() as c:
+        rec = c.execute(select(password_resets).where(password_resets.c.token_hash == th)).mappings().first()
+        if not rec or rec['used'] or rec['exp'] < now_ts:
+            raise HTTPException(400, 'This password reset link is invalid or has expired. Please request a new one.')
+        user = c.execute(select(users).where(users.c.id == rec['user_id'])).mappings().first()
+        if not user:
+            raise HTTPException(400, 'Account no longer exists.')
+
+    problem = password_problem(payload.new_password, user['email'])
+    if problem:
+        raise HTTPException(422, problem)
+
+    new_hash = hash_password(payload.new_password)
+    with _engine.begin() as c:
+        c.execute(update(users).where(users.c.id == user['id']).values(pw_hash=new_hash))
+        c.execute(update(password_resets).where(password_resets.c.token_hash == th).values(used=1))
+        c.execute(delete(user_sessions).where(user_sessions.c.user_id == user['id']))
+    limiter.hits.pop(f'signin-acct:{user["email"]}', None)
+    return {'ok': True, 'message': 'Your password has been updated. You can now sign in with your new password.'}
+
+
 @router.get('/api/account/me')
 def me(request: Request):
     u = user_for_session(_engine, request.cookies.get(SESSION_COOKIE))
@@ -434,6 +550,29 @@ def resolve(eid: int, request: Request):
 # --------------------------------------------------------------------------------------
 # Notifications: always stored; e-mailed only when SMTP_* env vars are configured
 # --------------------------------------------------------------------------------------
+def _send_email(to_addr: str, subject: str, body: str) -> None:
+    host = os.environ.get('SMTP_HOST')
+    if not host:
+        return
+
+    def send():
+        try:
+            msg = EmailMessage()
+            msg['Subject'], msg['To'] = subject[:200], to_addr
+            msg['From'] = os.environ.get('SMTP_FROM', os.environ.get('SMTP_USER', SUPPORT_EMAIL))
+            msg['Reply-To'] = SUPPORT_EMAIL
+            msg.set_content(body)
+            with smtplib.SMTP(host, int(os.environ.get('SMTP_PORT', '587')), timeout=15) as s:
+                s.starttls()
+                if os.environ.get('SMTP_USER'):
+                    s.login(os.environ['SMTP_USER'], os.environ.get('SMTP_PASSWORD', ''))
+                s.send_message(msg)
+        except Exception:
+            pass
+
+    threading.Thread(target=send, daemon=True).start()
+
+
 def _notify(subject: str, body: str, enquiry_id: Optional[int] = None) -> None:
     host = os.environ.get('SMTP_HOST')
     if not host:

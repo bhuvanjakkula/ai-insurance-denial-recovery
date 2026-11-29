@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: medrecover-ai
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.11"
+      - key: SUPPORT_EMAIL
+        value: contact@apolloaiglobalcompany.com
+      - key: STRIPE_LINK_PROFESSIONAL
+        value: https://buy.stripe.com/aFa9AL7dsfWt7D16ce2oE1l
+      - key: STRIPE_LINK_ENTERPRISE
+        value: https://buy.stripe.com/fZu9AL41g9y57D1bwy2oE1k
+      - key: TENANT_ID
+        value: demo-clinic

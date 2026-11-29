@@ -413,13 +413,18 @@ def score_denial(
         add('Chart evidence coverage', _clamp((evidence_coverage - 60) * 0.35, -15, 15),
             f'Evidence Gap Radar coverage is {evidence_coverage}/100 versus a neutral 60.')
 
-    prob = round(_clamp(prob, 2, 97))
     path = path_for(category, group_code, rarcs, days_to_deadline)
     cost = appeal_cost_usd()
-    expected = round(denied_amount * prob / 100, 2)
-    net = round(expected - cost, 2)
-    if path not in _NON_APPEAL_PATHS and net <= 0:
-        path = 'write_off'
+    if path in ('bill_patient', 'no_action'):
+        prob = 0
+        expected = 0.0
+        net = 0.0
+    else:
+        prob = round(_clamp(prob, 2, 97))
+        expected = round(denied_amount * prob / 100, 2)
+        net = round(expected - cost, 2)
+        if path not in _NON_APPEAL_PATHS and net <= 0:
+            path = 'write_off'
     worth = path not in _NON_APPEAL_PATHS
     return {
         'probability': prob,

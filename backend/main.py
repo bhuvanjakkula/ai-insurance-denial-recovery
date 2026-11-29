@@ -3,12 +3,13 @@ AI Insurance Denial Recovery — High-Performance Clinic RCM API.
 Synthetic/de-identified data only.
 """
 import csv
+import hashlib
 import io
 import json
 import os
 import re
 import secrets
-from datetime import datetime, timezone, date
+from datetime import datetime, timezone, date, timedelta
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from fastapi import FastAPI, Depends, HTTPException, Header, UploadFile, File, Query, Body, Request, Response
@@ -28,6 +29,9 @@ from backend.compliance import (
     chain_hash, verify_chain, redact_phi, resolve_key, has_permission, GENESIS
 )
 from backend.llm import enhance_appeal, status as llm_status
+from backend.scrubber import scrub_claim, parse_837p, sample_837p
+from backend.policy_intel import generate_p2p_brief
+from backend.simulation import run_monte_carlo_forecast
 from backend import security, accounts
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -334,8 +338,8 @@ def css():
 def javascript():
     return FileResponse(ROOT / 'frontend' / 'app.js', media_type='application/javascript')
 
-# Public pages (sign in / sign up / pricing & support / owner login)
-for _path, _file in (('/signin', 'auth.html'), ('/signup', 'auth.html'), ('/auth', 'auth.html'), ('/pricing', 'pricing.html'), ('/owner-login', 'owner-login.html')):
+# Public pages (sign in / sign up / forgot & reset password / pricing & support / owner login)
+for _path, _file in (('/signin', 'auth.html'), ('/signup', 'auth.html'), ('/forgot-password', 'auth.html'), ('/reset-password', 'auth.html'), ('/auth', 'auth.html'), ('/pricing', 'pricing.html'), ('/owner-login', 'owner-login.html')):
     app.add_api_route(_path, (lambda f=_file: FileResponse(ROOT / 'frontend' / f)), methods=['GET'], include_in_schema=False)
 for _path, _file in (('/auth.js', 'auth.js'), ('/pricing.js', 'pricing.js'), ('/owner-login.js', 'owner-login.js')):
     app.add_api_route(_path, (lambda f=_file: FileResponse(ROOT / 'frontend' / f, media_type='application/javascript')),
@@ -813,17 +817,19 @@ def seed_demo_claims(
     tenant: str = Depends(tenant_auth),
     db: Session = Depends(db_session)
 ):
+    today = date.today()
+    d = lambda offset: (today + timedelta(days=offset)).isoformat()
     sample_claims = [
-        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-01", "payer": "Aetna Commercial", "service_date": "2026-09-02", "denial_code": "CO-50", "denied_amount": 2840.00, "appeal_deadline": "2026-11-05", "notes": "Lumbar MRI denied for conservative therapy failure proof"},
-        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-02", "payer": "UnitedHealthcare", "service_date": "2026-08-28", "denial_code": "CO-197", "denied_amount": 4200.00, "appeal_deadline": "2026-10-30", "notes": "Emergency knee arthroscopy prior auth reference disputed"},
-        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-03", "payer": "Blue Cross Blue Shield", "service_date": "2026-07-15", "denial_code": "CO-29", "denied_amount": 1650.00, "appeal_deadline": "2026-10-25", "notes": "Payer claimed timely filing window exceeded; clearinghouse 277 shows proof"},
-        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-04", "payer": "Cigna HealthCare", "service_date": "2026-09-10", "denial_code": "CO-16", "denied_amount": 950.00, "appeal_deadline": "2026-12-10", "notes": "Operative report missing physician signature stamp"},
-        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-05", "payer": "Humana Medicare Advantage", "service_date": "2026-09-14", "denial_code": "CO-18", "denied_amount": 1120.00, "appeal_deadline": "2026-12-01", "notes": "Bilateral excision billed without distinct -59 modifier"},
-        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-06", "payer": "Medicare Part B", "service_date": "2026-09-01", "denial_code": "CO-97", "denied_amount": 780.00, "appeal_deadline": "2026-12-15", "notes": "Separate E/M 99214 bundled with minor injection"},
-        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-07", "payer": "Kaiser Permanente", "service_date": "2026-09-20", "denial_code": "CO-109", "denied_amount": 3400.00, "appeal_deadline": "2026-11-20", "notes": "COB update needed; primary policy terminated, spouse policy active"},
-        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-08", "payer": "UnitedHealthcare", "service_date": "2026-09-22", "denial_code": "CO-50", "denied_amount": 5100.00, "appeal_deadline": "2026-10-28", "notes": "High dollar biologic infusion denied under medical policy"},
-        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-09", "payer": "Aetna Commercial", "service_date": "2026-09-25", "denial_code": "CO-197", "denied_amount": 1890.00, "appeal_deadline": "2026-11-12", "notes": "Outpatient echocardiogram pre-auth number omitted on 837P"},
-        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-10", "payer": "Cigna HealthCare", "service_date": "2026-08-10", "denial_code": "CO-29", "denied_amount": 820.00, "appeal_deadline": "2026-10-20", "notes": "Expiring in 4 days! High priority appeal needed immediately"}
+        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-01", "payer": "Aetna Commercial", "service_date": d(-45), "denial_code": "CO-50", "denied_amount": 2840.00, "appeal_deadline": d(6), "notes": "Lumbar MRI denied for conservative therapy failure proof"},
+        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-02", "payer": "UnitedHealthcare", "service_date": d(-52), "denial_code": "CO-197", "denied_amount": 4200.00, "appeal_deadline": d(9), "notes": "Emergency knee arthroscopy prior auth reference disputed"},
+        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-03", "payer": "Blue Cross Blue Shield", "service_date": d(-95), "denial_code": "CO-29", "denied_amount": 1650.00, "appeal_deadline": d(-3), "notes": "Payer claimed timely filing window exceeded; clearinghouse 277 shows proof"},
+        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-04", "payer": "Cigna HealthCare", "service_date": d(-30), "denial_code": "CO-16", "denied_amount": 950.00, "appeal_deadline": d(32), "notes": "Operative report missing physician signature stamp"},
+        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-05", "payer": "Humana Medicare Advantage", "service_date": d(-28), "denial_code": "CO-18", "denied_amount": 1120.00, "appeal_deadline": d(24), "notes": "Bilateral excision billed without distinct -59 modifier"},
+        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-06", "payer": "Medicare Part B", "service_date": d(-38), "denial_code": "CO-97", "denied_amount": 780.00, "appeal_deadline": d(40), "notes": "Separate E/M 99214 bundled with minor injection"},
+        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-07", "payer": "Kaiser Permanente", "service_date": d(-24), "denial_code": "CO-109", "denied_amount": 3400.00, "appeal_deadline": d(18), "notes": "COB update needed; primary policy terminated, spouse policy active"},
+        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-08", "payer": "UnitedHealthcare", "service_date": d(-40), "denial_code": "CO-50", "denied_amount": 5100.00, "appeal_deadline": d(5), "notes": "High dollar biologic infusion denied under medical policy"},
+        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-09", "payer": "Aetna Commercial", "service_date": d(-21), "denial_code": "CO-197", "denied_amount": 1890.00, "appeal_deadline": d(14), "notes": "Outpatient echocardiogram pre-auth number omitted on 837P"},
+        {"clinic_name": "Metro Health Specialists", "claim_number": "SYN-2026-10", "payer": "Cigna HealthCare", "service_date": d(-65), "denial_code": "CO-29", "denied_amount": 820.00, "appeal_deadline": d(4), "notes": "Expiring in 4 days! High priority appeal needed immediately"}
     ]
 
     added = 0
@@ -1149,3 +1155,230 @@ def enhance_appeal_endpoint(
         'meta': res,
         'differs': enhanced.strip() != body_to_enhance.strip()
     }
+
+
+# --------------------------------------------------------------------------------------
+# MedRecover AI v3.0: Pre-Submission Claim Scrubber (X12 837P & NCCI/Auth Pre-Flight)
+# --------------------------------------------------------------------------------------
+class ScrubberServiceLine(BaseModel):
+    cpt: str
+    modifiers: List[str] = Field(default_factory=list)
+    charge: float = 0.0
+    units: int = 1
+
+
+class ScrubberInput(BaseModel):
+    edi_837p: Optional[str] = None
+    payer: Optional[str] = None
+    service_date: Optional[str] = None
+    billed_amount: Optional[float] = None
+    rendering_npi: Optional[str] = None
+    prior_auth_number: Optional[str] = None
+    icd10_codes: List[str] = Field(default_factory=list)
+    service_lines: List[ScrubberServiceLine] = Field(default_factory=list)
+    clinical_summary: Optional[str] = ''
+
+
+@app.get('/api/scrubber/sample-837p')
+def scrubber_sample_837p():
+    return {'sample_837p': sample_837p()}
+
+
+@app.post('/api/scrubber/scrub')
+def run_claim_scrubber(
+    payload: ScrubberInput,
+    tenant: str = Depends(tenant_auth),
+    db: Session = Depends(db_session),
+):
+    if payload.edi_837p and payload.edi_837p.strip():
+        found = phi_findings(payload.edi_837p)
+        if found:
+            raise HTTPException(422, 'Safety check: EDI text appears to contain ' + ', '.join(found) + '. Synthetic/de-identified data only.')
+        try:
+            parsed = parse_837p(payload.edi_837p)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        claim_dict = {
+            **parsed,
+            'clinical_summary': payload.clinical_summary or '',
+        }
+        # Allow explicit overrides on top of parsed 837P (e.g., after applying auto-fixes)
+        if payload.prior_auth_number:
+            claim_dict['prior_auth_number'] = payload.prior_auth_number
+        if payload.rendering_npi:
+            claim_dict['rendering_npi'] = payload.rendering_npi
+    else:
+        if payload.clinical_summary:
+            found = phi_findings(payload.clinical_summary)
+            if found:
+                raise HTTPException(422, 'Safety check: Clinical summary appears to contain ' + ', '.join(found) + '.')
+        claim_dict = {
+            'payer': payload.payer or 'UnitedHealthcare',
+            'service_date': payload.service_date or date.today().isoformat(),
+            'billed_amount': payload.billed_amount or 0.0,
+            'rendering_npi': payload.rendering_npi or '',
+            'prior_auth_number': payload.prior_auth_number or '',
+            'icd10_codes': payload.icd10_codes,
+            'service_lines': [ln.model_dump() for ln in payload.service_lines],
+            'clinical_summary': payload.clinical_summary or '',
+        }
+
+    result = scrub_claim(claim_dict)
+    log(db, tenant, 'claim_scrubbed', result['clean_claim_score'])
+    db.commit()
+    return result
+
+
+# --------------------------------------------------------------------------------------
+# MedRecover AI v3.0: Policy Knowledge Graph, Prompt-Pay Interest & P2P Clinical Brief
+# --------------------------------------------------------------------------------------
+@app.get('/api/claims/{claim_id}/policy-brief')
+def claim_policy_brief(
+    claim_id: int,
+    tenant: str = Depends(tenant_auth),
+    db: Session = Depends(db_session),
+):
+    c = get_claim(db, tenant, claim_id)
+    ana = assess(c)
+    radar = latest_radar_result(db, tenant, c.id)
+    brief = generate_p2p_brief(serialize(c), ana, radar)
+    log(db, tenant, 'policy_p2p_brief_generated', c.id)
+    db.commit()
+    return brief
+
+
+@app.get('/api/claims/{claim_id}/signed-packet')
+def claim_signed_packet(
+    claim_id: int,
+    tenant: str = Depends(tenant_auth),
+    db: Session = Depends(db_session),
+):
+    """Build a tamper-evident SHA-256 + ML-DSA-65 post-quantum signed clinical appeal packet."""
+    c = get_claim(db, tenant, claim_id)
+    ana = assess(c)
+    radar = latest_radar_result(db, tenant, c.id)
+    brief = generate_p2p_brief(serialize(c), ana, radar)
+    latest_appeal = db.scalar(
+        select(Appeal).where(Appeal.claim_id == c.id, Appeal.tenant_id == tenant).order_by(Appeal.id.desc())
+    )
+    appeal_body = latest_appeal.body if latest_appeal else draft_appeal(c, ana, level=1, radar=radar)
+
+    packet_body = {
+        'schema': 'medrecover.signed_appeal_packet.v3',
+        'generated_at': now(),
+        'tenant': tenant,
+        'claim': serialize(c),
+        'triage': {
+            'category': ana['category'],
+            'priority_score': ana['priority_score'],
+            'benchmark_reversal_rate': ana['benchmark_reversal_rate'],
+            'statutory_basis': ana.get('citation') or ana.get('statutory_basis') or brief['policy']['authority'],
+        },
+        'policy': brief['policy'],
+        'prompt_pay': brief['prompt_pay'],
+        'evidence_coverage': radar.get('coverage') if radar else None,
+        'appeal_letter': appeal_body,
+        'p2p_script': brief['p2p_script']['full_script_text'],
+    }
+    canonical = json.dumps(packet_body, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    digest = hashlib.sha256(canonical).hexdigest()
+
+    # Sign the packet digest with the server's ML-DSA-65 attestation key
+    pqc_att = security.attest(tenant, digest, 1, now())
+    log(db, tenant, 'pqc_signed_packet_exported', c.id)
+    db.commit()
+    return {
+        'packet': packet_body,
+        'integrity': {
+            'sha256': digest,
+            'pqc_algorithm': security.ALGORITHM,
+            'attestation': pqc_att,
+        },
+    }
+
+
+# --------------------------------------------------------------------------------------
+# MedRecover AI v3.0: Monte Carlo Stochastic Cashflow Forecast & CFO What-If Simulator
+# --------------------------------------------------------------------------------------
+class MonteCarloInput(BaseModel):
+    trials: int = Field(default=500, ge=100, le=2000)
+    velocity_boost_pct: float = Field(default=0.0, ge=0.0, le=50.0)
+    level2_escalation: bool = False
+    evidence_lift_pts: float = Field(default=0.0, ge=0.0, le=30.0)
+    auth_gate_reduction_pct: float = Field(default=0.0, ge=0.0, le=80.0)
+
+
+def _scored_tenant_claims(db: Session, tenant: str) -> List[Dict[str, Any]]:
+    rows = db.scalars(select(Claim).where(Claim.tenant_id == tenant)).all()
+    serialized_all = [{**serialize(c), 'category': assess(c)['category']} for c in rows]
+    hist = payer_history(serialized_all)
+    claims_data = []
+    for c in rows:
+        item = serialize(c)
+        ana = assess(c)
+        item['category'] = ana['category']
+        group_code = c.denial_code.split('-')[0].upper() if '-' in c.denial_code else 'CO'
+        d_left = days_until(c.appeal_deadline)
+        item['days'] = d_left
+        radar_scan = latest_radar_result(db, tenant, c.id)
+        cov = radar_scan.get('coverage') if radar_scan else None
+        item['intel'] = score_denial(
+            category=ana['category'],
+            group_code=group_code,
+            rarcs=[],
+            denied_amount=float(c.denied_amount),
+            days_to_deadline=d_left,
+            payer=c.payer,
+            history=hist.get((c.payer, ana['category'])),
+            evidence_coverage=cov,
+        )
+        claims_data.append(item)
+    return claims_data
+
+
+@app.post('/api/analytics/monte-carlo')
+def analytics_monte_carlo_post(
+    payload: MonteCarloInput = Body(default=MonteCarloInput()),
+    tenant: str = Depends(tenant_auth),
+    db: Session = Depends(db_session),
+):
+    claims_data = _scored_tenant_claims(db, tenant)
+    baseline = run_monte_carlo_forecast(claims_data, today=date.today(), n_trials=payload.trials)
+    has_scenario = any([
+        payload.velocity_boost_pct > 0,
+        payload.level2_escalation,
+        payload.evidence_lift_pts > 0,
+        payload.auth_gate_reduction_pct > 0,
+    ])
+    if has_scenario:
+        scenario = run_monte_carlo_forecast(
+            claims_data,
+            today=date.today(),
+            n_trials=payload.trials,
+            scenario=payload.model_dump(),
+        )
+        delta_p50 = round(scenario['summary']['p50_median'] - baseline['summary']['p50_median'], 2)
+        delta_net = round(scenario['summary']['net_p50_after_escalation'] - baseline['summary']['p50_median'], 2)
+        return {
+            **scenario,
+            'baseline_p50': baseline['summary']['p50_median'],
+            'delta_p50': delta_p50,
+            'delta_net_p50': delta_net,
+        }
+    return {
+        **baseline,
+        'baseline_p50': baseline['summary']['p50_median'],
+        'delta_p50': 0.0,
+        'delta_net_p50': 0.0,
+    }
+
+
+@app.get('/api/analytics/monte-carlo')
+def analytics_monte_carlo_get(
+    trials: int = Query(default=500, ge=100, le=2000),
+    tenant: str = Depends(tenant_auth),
+    db: Session = Depends(db_session),
+):
+    claims_data = _scored_tenant_claims(db, tenant)
+    res = run_monte_carlo_forecast(claims_data, today=date.today(), n_trials=trials)
+    return {**res, 'baseline_p50': res['summary']['p50_median'], 'delta_p50': 0.0, 'delta_net_p50': 0.0}

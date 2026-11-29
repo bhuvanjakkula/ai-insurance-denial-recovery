@@ -116,23 +116,28 @@ async function detectOwner() {
 
 // Navigation
 function showSection(sectionId) {
-  const sections = ['actions', 'remit', 'dashboard', 'intake', 'audit'];
+  const sections = ['actions', 'remit', 'scrubber', 'sim', 'dashboard', 'intake', 'audit'];
   sections.forEach(s => {
     const el = $(s);
     if (el) el.style.display = (s === sectionId) ? 'block' : 'none';
   });
 
-  $('navActions').classList.toggle('active', sectionId === 'actions');
-  $('navRemit').classList.toggle('active', sectionId === 'remit');
-  $('navDashboard').classList.toggle('active', sectionId === 'dashboard');
-  $('navIntake').classList.toggle('active', sectionId === 'intake');
-  $('navAudit').classList.toggle('active', sectionId === 'audit');
+  $('navActions')?.classList.toggle('active', sectionId === 'actions');
+  $('navRemit')?.classList.toggle('active', sectionId === 'remit');
+  $('navScrubber')?.classList.toggle('active', sectionId === 'scrubber');
+  $('navSim')?.classList.toggle('active', sectionId === 'sim');
+  $('navDashboard')?.classList.toggle('active', sectionId === 'dashboard');
+  $('navIntake')?.classList.toggle('active', sectionId === 'intake');
+  $('navAudit')?.classList.toggle('active', sectionId === 'audit');
 
   if (sectionId === 'audit') {
     loadAudit();
   }
   if (sectionId === 'actions') {
     loadActionCenter();
+  }
+  if (sectionId === 'sim') {
+    loadMonteCarlo();
   }
 }
 
@@ -812,11 +817,18 @@ function printModalLetter() {
 const RADAR_COLORS = { MET: '#10b981', PARTIAL: '#f59e0b', MISSING: '#f43f5e' };
 
 function switchStudioTab(tab) {
+  const isTriage = tab === 'triage';
   const isRadar = tab === 'radar';
-  $('tabTriage').style.display = isRadar ? 'none' : 'block';
-  $('tabRadar').style.display = isRadar ? 'block' : 'none';
-  $('tabBtnTriage').classList.toggle('active', !isRadar);
-  $('tabBtnRadar').classList.toggle('active', isRadar);
+  const isPolicy = tab === 'policy';
+  if ($('tabTriage')) $('tabTriage').style.display = isTriage ? 'block' : 'none';
+  if ($('tabRadar')) $('tabRadar').style.display = isRadar ? 'block' : 'none';
+  if ($('tabPolicy')) $('tabPolicy').style.display = isPolicy ? 'block' : 'none';
+  $('tabBtnTriage')?.classList.toggle('active', isTriage);
+  $('tabBtnRadar')?.classList.toggle('active', isRadar);
+  $('tabBtnPolicy')?.classList.toggle('active', isPolicy);
+  if (isPolicy && state.activeClaim) {
+    loadPolicyBrief(state.activeClaim.id);
+  }
 }
 
 function resetRadarPanel() {
@@ -1145,7 +1157,9 @@ async function seedDemoClaims() {
   try {
     const res = await api('/claims/seed-demo', { method: 'POST' });
     showToast(`Seeded ${res.seeded} realistic synthetic claims into worklist.`, 'success');
-    refresh();
+    await refresh();
+    loadActionCenter();
+    if ($('sim') && $('sim').style.display !== 'none') loadMonteCarlo();
   } catch (err) {
     showToast('Failed to seed demo claims.', 'error');
   }
@@ -1224,3 +1238,319 @@ window.addEventListener('DOMContentLoaded', () => {
 
   detectOwner().then(() => { refresh(); showSection('actions'); startLive(); });
 });
+
+// =============================================================================
+// MedRecover AI v3.0 — Pre-Submission Claim Scrubber (X12 837P & NCCI)
+// =============================================================================
+async function loadScrubberSample() {
+  try {
+    const res = await fetch('/api/scrubber/sample-837p').then(r => r.json());
+    $('scrubberEdiText').value = res.sample_837p || '';
+    showToast('Loaded synthetic X12 837P with NCCI bundling, missing prior auth & unspecified ICD-10 traps.', 'info');
+  } catch (err) {
+    showToast('Could not load sample 837P.', 'error');
+  }
+}
+
+async function runScrubber(customPayload = null) {
+  const edi = $('scrubberEdiText')?.value.trim() || '';
+  if (!customPayload && !edi) {
+    showToast('Paste an X12 837P claim or click "Load sample 837P" first.', 'error');
+    return;
+  }
+  const btn = $('btnRunScrub');
+  if (btn) { btn.disabled = true; btn.textContent = 'Scrubbing…'; }
+  try {
+    const body = customPayload || { edi_837p: edi };
+    const result = await api('/scrubber/scrub', { method: 'POST', body: JSON.stringify(body) });
+    state.lastScrubResult = result;
+    renderScrubberResult(result);
+    showToast(`Clean Claim Score: ${result.clean_claim_score}/100 (${result.findings_count} findings).`,
+      result.verdict === 'READY_TO_SUBMIT' ? 'success' : 'info');
+  } catch (err) {
+    // surfaced by api()
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '🛡 Scrub Claim Before Submission'; }
+  }
+}
+
+function renderScrubberResult(r) {
+  const out = $('scrubberOutput');
+  if (!out) return;
+  const fixBtn = $('btnAutoFixScrub');
+  if (fixBtn) fixBtn.style.display = (r.auto_fixes && r.auto_fixes.length > 0) ? 'inline-flex' : 'none';
+
+  const color = r.clean_claim_score >= 85 ? '#10b981' : r.clean_claim_score >= 55 ? '#f59e0b' : '#f43f5e';
+  const circ = 2 * Math.PI * 36;
+
+  const findingsHtml = (r.findings || []).length
+    ? r.findings.map(f => `
+      <div class="scrub-finding ${escapeHtml(f.severity)}">
+        <div style="flex:1;">
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:4px;">
+            <span class="scrub-sev ${escapeHtml(f.severity)}">${escapeHtml(f.severity)}</span>
+            <span class="badge badge-code">${escapeHtml(f.predicted_carc)}</span>
+            <strong style="font-size:13px;">${escapeHtml(f.title)}</strong>
+          </div>
+          <p class="stat-caption" style="margin:0;">${escapeHtml(f.detail)}</p>
+        </div>
+        <div style="text-align:right; white-space:nowrap;">
+          <div style="font-weight:700; color:var(--accent-rose);">${money(f.dollar_risk)}</div>
+          <div class="stat-caption" style="font-size:11px;">-${f.penalty_pts} pts</div>
+        </div>
+      </div>`).join('')
+    : '<div class="p2p-box" style="border-color:rgba(16,185,129,0.4);"><strong>✓ Zero denial traps detected.</strong> This claim passes NCCI bundling, prior-auth, ICD-10 specificity, and timely-filing checks.</div>';
+
+  const fixesHtml = (r.auto_fixes || []).length
+    ? `<div class="p2p-box" style="margin-top:12px;">
+         <h4>✨ Available 1-Click Auto-Fixes (${r.auto_fixes.length})</h4>
+         <ul style="margin:6px 0 0 18px;">${r.auto_fixes.map(fx => `<li>${escapeHtml(fx.label)}</li>`).join('')}</ul>
+       </div>`
+    : '';
+
+  out.innerHTML = `
+    <div class="panel">
+      <div class="scrub-hero">
+        <div class="coverage-ring">
+          <svg width="86" height="86" viewBox="0 0 86 86">
+            <circle class="ring-bg" cx="43" cy="43" r="36"/>
+            <circle class="ring-fg" cx="43" cy="43" r="36" stroke="${color}"
+              stroke-dasharray="${circ}" stroke-dashoffset="${circ * (1 - r.clean_claim_score / 100)}"/>
+          </svg>
+          <div class="ring-num">${r.clean_claim_score}<small>CLEAN</small></div>
+        </div>
+        <div style="flex:1; min-width:220px;">
+          <div style="font-weight:700; font-size:16px; color:${color};">${escapeHtml(r.verdict_label)}</div>
+          <p class="stat-caption" style="margin:4px 0;">
+            Payer: <strong>${escapeHtml(r.payer)}</strong> · Billed: <strong>${money(r.billed_amount)}</strong> ·
+            Revenue at Risk: <strong style="color:var(--accent-rose);">${money(r.estimated_revenue_at_risk)}</strong> ·
+            Timely Filing Remaining: <strong>${r.days_until_timely_limit ?? 'N/A'} days</strong>
+          </p>
+          <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:6px;">
+            ${(r.normalized_claim?.service_lines || []).map(l =>
+              `<span class="badge badge-code">CPT ${escapeHtml(l.cpt)}${l.modifiers.length ? '-' + l.modifiers.join(',') : ''} (${money(l.charge)})</span>`
+            ).join('')}
+            ${(r.normalized_claim?.icd10_codes || []).map(dx =>
+              `<span class="badge badge-category">ICD ${escapeHtml(dx)}</span>`
+            ).join('')}
+          </div>
+        </div>
+      </div>
+      <h3 class="ac-h2" style="margin-bottom:10px;">Pre-Flight Denial Risk Findings (${r.findings_count})</h3>
+      ${findingsHtml}
+      ${fixesHtml}
+    </div>`;
+}
+
+async function applyScrubberAutoFixes() {
+  const prev = state.lastScrubResult;
+  if (!prev || !prev.normalized_claim) return;
+  const claim = JSON.parse(JSON.stringify(prev.normalized_claim));
+  for (const fx of (prev.auto_fixes || [])) {
+    if (fx.action === 'set_field') {
+      claim[fx.field] = fx.value;
+    } else if (fx.action === 'replace_icd10') {
+      claim.icd10_codes = claim.icd10_codes.map(c => c === fx.old ? fx.new : c);
+    } else if (fx.action === 'add_modifier') {
+      const line = claim.service_lines.find(l => l.cpt === fx.cpt);
+      if (line && !line.modifiers.includes(fx.modifier)) line.modifiers.push(fx.modifier);
+    } else if (fx.action === 'remove_cpt') {
+      claim.service_lines = claim.service_lines.filter(l => l.cpt !== fx.cpt);
+    }
+  }
+  await runScrubber(claim);
+  showToast('Auto-fixes applied and claim re-scrubbed!', 'success');
+}
+
+// =============================================================================
+// MedRecover AI v3.0 — Monte Carlo Forecast & CFO What-If Simulator
+// =============================================================================
+async function loadMonteCarlo() {
+  const payload = {
+    trials: 500,
+    velocity_boost_pct: parseFloat($('simVelocity')?.value || '0'),
+    evidence_lift_pts: parseFloat($('simEvidence')?.value || '0'),
+    auth_gate_reduction_pct: parseFloat($('simAuthGate')?.value || '0'),
+    level2_escalation: !!$('simLevel2')?.checked,
+  };
+  try {
+    const data = await api('/analytics/monte-carlo', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    renderMonteCarlo(data);
+  } catch (err) {
+    // surfaced by api()
+  }
+}
+
+function renderMonteCarloSvg(weeks) {
+  if (!weeks || !weeks.length) return '<p class="stat-caption">Seed or import claims to generate stochastic forecast bands.</p>';
+  const W = 760, H = 240, padL = 62, padR = 20, padT = 18, padB = 32;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const maxVal = Math.max(100, ...weeks.map(w => w.cumulative_p90));
+  const x = i => padL + (i / (weeks.length - 1)) * plotW;
+  const y = v => padT + plotH - (v / maxVal) * plotH;
+
+  const p90Pts = weeks.map((w, i) => `${x(i).toFixed(1)},${y(w.cumulative_p90).toFixed(1)}`);
+  const p50Pts = weeks.map((w, i) => `${x(i).toFixed(1)},${y(w.cumulative_p50).toFixed(1)}`);
+  const p10Pts = weeks.map((w, i) => `${x(i).toFixed(1)},${y(w.cumulative_p10).toFixed(1)}`);
+  const bandPoly = [...p90Pts, ...p10Pts.slice().reverse()].join(' ');
+
+  const gridLines = [0, 0.25, 0.5, 0.75, 1].map(f => {
+    const yy = y(maxVal * f);
+    return `<line x1="${padL}" y1="${yy}" x2="${W - padR}" y2="${yy}" stroke="rgba(148,163,184,0.16)" stroke-dasharray="3,3"/>` +
+           `<text x="${padL - 8}" y="${yy + 4}" text-anchor="end" fill="#94a3b8" font-size="10.5">${money(maxVal * f).replace('.00','')}</text>`;
+  }).join('');
+
+  const xLabels = weeks.map((w, i) =>
+    `<text x="${x(i)}" y="${H - 8}" text-anchor="middle" fill="#94a3b8" font-size="10.5">W${w.week}</text>`
+  ).join('');
+
+  return `
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%; height:auto; max-height:260px;" role="img" aria-label="Monte Carlo P10 P50 P90 recovery bands">
+      ${gridLines}
+      <polygon points="${bandPoly}" fill="rgba(59,130,246,0.16)"/>
+      <polyline points="${p90Pts.join(' ')}" fill="none" stroke="#10b981" stroke-width="2" stroke-dasharray="5,4"/>
+      <polyline points="${p50Pts.join(' ')}" fill="none" stroke="#3b82f6" stroke-width="3"/>
+      <polyline points="${p10Pts.join(' ')}" fill="none" stroke="#f59e0b" stroke-width="2" stroke-dasharray="5,4"/>
+      ${weeks.map((w, i) => `<circle cx="${x(i)}" cy="${y(w.cumulative_p50)}" r="3.5" fill="#3b82f6"/>`).join('')}
+      ${xLabels}
+    </svg>
+    <div style="display:flex; gap:18px; flex-wrap:wrap; font-size:12px; color:var(--text-muted); margin-top:6px;">
+      <span><strong style="color:#10b981;">--- P90 Optimistic</strong></span>
+      <span><strong style="color:#3b82f6;">— P50 Median Expected</strong></span>
+      <span><strong style="color:#f59e0b;">--- P10 Conservative</strong></span>
+    </div>`;
+}
+
+function renderMonteCarlo(data) {
+  const s = data.summary || {};
+  const deltaTone = data.delta_p50 > 0 ? 'var(--accent-emerald)' : 'var(--text-main)';
+  if ($('simKpis')) {
+    $('simKpis').innerHTML = `
+      <article class="stat-card">
+        <div class="stat-header"><span class="stat-label">P10 Conservative (12w)</span><div class="stat-icon icon-amber">🛡</div></div>
+        <div class="stat-value">${money(s.p10_conservative)}</div>
+        <div class="stat-caption">90% confidence floor (${data.trials} trials)</div>
+      </article>
+      <article class="stat-card">
+        <div class="stat-header"><span class="stat-label">P50 Median Recovery</span><div class="stat-icon icon-blue">📈</div></div>
+        <div class="stat-value">${money(s.p50_median)}</div>
+        <div class="stat-caption" style="color:${deltaTone};">${data.delta_p50 > 0 ? '+' + money(data.delta_p50) + ' vs baseline' : 'Baseline median forecast'}</div>
+      </article>
+      <article class="stat-card">
+        <div class="stat-header"><span class="stat-label">P90 Optimistic (12w)</span><div class="stat-icon icon-emerald">🚀</div></div>
+        <div class="stat-value" style="color:var(--accent-emerald);">${money(s.p90_optimistic)}</div>
+        <div class="stat-caption">Upside cash recovery band</div>
+      </article>
+      <article class="stat-card">
+        <div class="stat-header"><span class="stat-label">14-Day Deadline VaR</span><div class="stat-icon icon-rose">⏱</div></div>
+        <div class="stat-value" style="color:var(--accent-rose);">${money(s.deadline_var_14d)}</div>
+        <div class="stat-caption">${s.prevented_auth_annualized > 0 ? 'Auth gate saves ' + money(s.prevented_auth_annualized) + '/yr' : 'Expected cash expiring <= 14d'}</div>
+      </article>`;
+  }
+  if ($('simChart')) {
+    $('simChart').innerHTML = renderMonteCarloSvg(data.weeks);
+  }
+  if ($('simPayers')) {
+    const rows = data.payer_scorecard || [];
+    $('simPayers').innerHTML = rows.length
+      ? `<div class="table-wrapper"><table>
+          <thead><tr><th>Payer</th><th>Open / Total</th><th>Denied Exposure</th><th>Expected Recovery</th><th>Est. Days to Pay</th><th>Friction Index</th></tr></thead>
+          <tbody>${rows.map(p => {
+            const fc = p.friction_index >= 70 ? '#f43f5e' : p.friction_index >= 58 ? '#f59e0b' : '#10b981';
+            return `<tr>
+              <td><strong>${escapeHtml(p.payer)}</strong></td>
+              <td>${p.open_claims} / ${p.claims}</td>
+              <td>${money(p.denied_exposure)}</td>
+              <td style="color:var(--accent-emerald); font-weight:600;">${money(p.expected_recovery)}</td>
+              <td>${p.est_days_to_pay}d</td>
+              <td><span class="friction-bar-bg"><span class="friction-bar-fg" style="width:${p.friction_index}%; background:${fc};"></span></span><strong>${p.friction_index}</strong>/100</td>
+            </tr>`;
+          }).join('')}</tbody>
+        </table></div>`
+      : '<p class="stat-caption">No claims loaded yet. Click "Seed 10 Claims" to populate payer intelligence.</p>';
+  }
+}
+
+// =============================================================================
+// MedRecover AI v3.0 — Policy Knowledge Graph, Prompt-Pay & P2P Brief + PQC Packet
+// =============================================================================
+async function loadPolicyBrief(claimId) {
+  const box = $('policyBriefContainer');
+  if (!box) return;
+  box.innerHTML = '<p class="stat-caption">Generating CMS LCD/NCD policy match, statutory prompt-pay interest &amp; P2P script…</p>';
+  try {
+    const b = await api(`/claims/${claimId}/policy-brief`);
+    state.activePolicyBrief = b;
+    const pol = b.policy || {};
+    const pp = b.prompt_pay || {};
+    const p2p = b.p2p_script || {};
+    box.innerHTML = `
+      <div class="p2p-box">
+        <h4>📜 Matched Medical Policy (${escapeHtml(pol.policy_id)})</h4>
+        <div style="font-weight:700; margin-bottom:4px;">${escapeHtml(pol.payer_specific_policy)}</div>
+        <div class="stat-caption" style="margin-bottom:8px;">Authority: ${escapeHtml(pol.authority)}</div>
+        <ul style="margin:0 0 0 16px;">${(pol.required_criteria || []).map(c => `<li style="margin-bottom:4px;">${escapeHtml(c)}</li>`).join('')}</ul>
+      </div>
+
+      <div class="p2p-box" style="border-color:rgba(16,185,129,0.35);">
+        <h4>💰 Statutory Prompt-Pay Interest Leverage</h4>
+        <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+          <span>Overdue Past ${pp.clean_claim_window_days}d Clean-Claim Window: <strong>${pp.overdue_days} days</strong></span>
+          <span style="color:var(--accent-emerald); font-weight:700;">+${money(pp.accrued_interest_usd)} (${pp.statutory_apr_pct}% APR)</span>
+        </div>
+        <div class="stat-caption" style="margin-top:4px;">Total Claim + Interest Demand: <strong>${money(pp.total_claim_plus_interest_usd)}</strong> · ${escapeHtml(pp.statute_reference)}</div>
+      </div>
+
+      <div class="p2p-box">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+          <h4 style="margin:0;">🩺 5-Minute Physician Peer-to-Peer (P2P) Script</h4>
+          <button class="btn btn-secondary btn-sm" style="padding:3px 8px; font-size:11px;" onclick="copyP2pScript()">📋 Copy Script</button>
+        </div>
+        <p style="margin-bottom:8px;"><strong>Opening Hook:</strong> ${escapeHtml(p2p.opening_hook)}</p>
+        ${(p2p.rebuttals || []).map(r => `
+          <div class="p2p-rebuttal">
+            <div style="color:var(--accent-amber); font-weight:600;">Payer: "${escapeHtml(r.objection)}"</div>
+            <div>→ <strong>Rebuttal:</strong> ${escapeHtml(r.rebuttal)}</div>
+          </div>`).join('')}
+        <p style="margin-top:8px; color:var(--text-muted);"><strong>Closing Leverage:</strong> ${escapeHtml(p2p.closing_leverage)}</p>
+      </div>
+
+      <div class="p2p-box">
+        <h4>🪜 Statutory Appeal Escalation Ladder</h4>
+        ${(b.escalation_ladder || []).map(st => `
+          <div class="ladder-step">
+            <span class="badge badge-code">L${st.level}</span>
+            <div style="flex:1;"><strong>${escapeHtml(st.name)}</strong><br><span class="stat-caption">Window: ${escapeHtml(st.window)} · Turnaround: ${escapeHtml(st.turnaround)}</span></div>
+          </div>`).join('')}
+      </div>`;
+  } catch (err) {
+    box.innerHTML = '<p class="stat-caption" style="color:var(--accent-rose);">Could not load policy brief.</p>';
+  }
+}
+
+async function copyP2pScript() {
+  const txt = state.activePolicyBrief?.p2p_script?.full_script_text;
+  if (!txt) return;
+  await navigator.clipboard.writeText(txt);
+  showToast('Peer-to-Peer physician script copied to clipboard!', 'success');
+}
+
+async function downloadSignedPacket() {
+  if (!state.activeClaim) return;
+  try {
+    const data = await api(`/claims/${state.activeClaim.id}/signed-packet`);
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `PQC_Signed_Appeal_Packet_${state.activeClaim.claim_number}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(`Downloaded ML-DSA-65 signed packet (SHA-256 ${data.integrity.sha256.slice(0, 12)}…).`, 'success');
+  } catch (err) {
+    // surfaced by api()
+  }
+}

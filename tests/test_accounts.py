@@ -39,7 +39,7 @@ def test_pricing_is_public_usd_and_three_plans():
     assert p['currency'] == 'USD' and p['trial_days'] == 90 and p['card_required'] is False
     assert [x['id'] for x in p['plans']] == ['starter', 'professional', 'enterprise']
     assert [x['price_usd'] for x in p['plans']] == [79, 199, 499]
-    assert p['support_email'] == 'bjtmusic12@gmail.com'
+    assert p['support_email'] == 'contact@apolloaiglobalcompany.com'
 
 
 def test_signup_creates_trial_and_session():
@@ -144,7 +144,7 @@ def test_enquiry_flow_inbox_is_owner_only():
     anon = new_client()
     r = anon.post('/api/support', json={'name': 'Pat', 'email': 'pat@example.com', 'topic': 'demo',
                                         'message': 'I would like a demo for my three clinics.'})
-    assert r.status_code == 201 and 'bjtmusic12@gmail.com' in r.json()['message']
+    assert r.status_code == 201 and 'contact@apolloaiglobalcompany.com' in r.json()['message']
     assert anon.get('/api/support/inbox').status_code == 403
     cust = new_client()
     signup(cust)

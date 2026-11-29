@@ -57,6 +57,12 @@
         <button class="nav-item" id="navRemit" onclick="showSection('remit')">
           <span class="nav-icon">🧠</span> Remittance AI
         </button>
+        <button class="nav-item" id="navScrubber" onclick="showSection('scrubber')">
+          <span class="nav-icon">🛡</span> Claim Scrubber
+        </button>
+        <button class="nav-item" id="navSim" onclick="showSection('sim')">
+          <span class="nav-icon">📊</span> Monte Carlo Intel
+        </button>
         <button class="nav-item" id="navIntake" onclick="showSection('intake')">
           <span class="nav-icon">＋</span> Add / Import Claims
         </button>
@@ -151,6 +157,90 @@
         <div class="panel" style="margin-top:18px;">
           <h2 class="ac-h2">Scored denial lines <span class="stat-caption" id="remitSummary"></span></h2>
           <div id="remitResults" class="ac-plays"><p class="stat-caption">Nothing parsed yet.</p></div>
+        </div>
+      </section>
+
+      <!-- ===================================================================
+           SECTION v3-A: PRE-SUBMISSION CLAIM SCRUBBER (X12 837P & NCCI AI)
+           =================================================================== -->
+      <section id="scrubber" style="display: none;">
+        <div class="ac-hero">
+          <div>
+            <h1 class="ac-title">Pre-Submission Claim Scrubber</h1>
+            <p class="stat-caption">Stop preventable denials before they leave your clinic. Checks X12 837P EDI against CMS NCCI bundling edits, payer prior-auth gates, ICD-10 medical necessity crosswalks, and timely-filing limits.</p>
+          </div>
+          <div class="ac-hero-actions">
+            <button class="btn btn-secondary btn-sm" id="btnLoad837p" onclick="loadScrubberSample()">⚡ Load sample 837P (with traps)</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <label for="scrubberEdiText" style="display:block; font-weight:600; font-size:12px; margin-bottom:6px; color:var(--text-muted);">X12 837P Professional Claim EDI (Zero-PHI — subscriber identity segments ignored)</label>
+          <textarea id="scrubberEdiText" rows="7" style="width:100%; font-family: var(--font-mono); font-size:12px;" placeholder="Paste synthetic X12 837P EDI text here, or click 'Load sample 837P' above..."></textarea>
+          <div style="display:flex; gap:10px; flex-wrap:wrap; margin-top:12px; align-items:center;">
+            <button class="btn btn-primary" id="btnRunScrub" onclick="runScrubber()">🛡 Scrub Claim Before Submission</button>
+            <button class="btn btn-success" id="btnAutoFixScrub" onclick="applyScrubberAutoFixes()" style="display:none;">✨ Apply Auto-Fixes &amp; Re-Scrub</button>
+          </div>
+        </div>
+
+        <div id="scrubberOutput" style="margin-top:18px;"></div>
+      </section>
+
+      <!-- ===================================================================
+           SECTION v3-B: MONTE CARLO STOCHASTIC FORECAST & PAYER INTEL
+           =================================================================== -->
+      <section id="sim" style="display: none;">
+        <div class="ac-hero">
+          <div>
+            <h1 class="ac-title">Monte Carlo Recovery Forecast &amp; Payer Intel</h1>
+            <p class="stat-caption">500-trial stochastic cashflow simulation with P10 / P50 / P90 confidence bands, 14-day Deadline Value-at-Risk (VaR), interactive CFO What-If levers, and Payer Friction Scorecard.</p>
+          </div>
+          <div class="ac-hero-actions">
+            <button class="btn btn-primary btn-sm" id="btnRunMonteCarlo" onclick="loadMonteCarlo()">🎲 Run 500-Trial Simulation</button>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-bottom:18px;">
+          <h2 class="ac-h2" style="margin-bottom:12px;">CFO What-If Scenario Levers <span class="stat-caption">adjust operational levers to project incremental cash unlocked</span></h2>
+          <div class="sim-controls-grid">
+            <div class="sim-control">
+              <div style="display:flex; justify-content:space-between; font-size:12px;">
+                <label for="simVelocity">Appeal Velocity Boost</label>
+                <strong id="simVelocityVal">0%</strong>
+              </div>
+              <input type="range" id="simVelocity" min="0" max="50" step="5" value="0" oninput="$('simVelocityVal').textContent=this.value+'%'; loadMonteCarlo();">
+            </div>
+            <div class="sim-control">
+              <div style="display:flex; justify-content:space-between; font-size:12px;">
+                <label for="simEvidence">Evidence Radar Doc Lift</label>
+                <strong id="simEvidenceVal">+0 pts</strong>
+              </div>
+              <input type="range" id="simEvidence" min="0" max="30" step="5" value="0" oninput="$('simEvidenceVal').textContent='+'+this.value+' pts'; loadMonteCarlo();">
+            </div>
+            <div class="sim-control">
+              <div style="display:flex; justify-content:space-between; font-size:12px;">
+                <label for="simAuthGate">Front-End Prior-Auth Gate</label>
+                <strong id="simAuthGateVal">0%</strong>
+              </div>
+              <input type="range" id="simAuthGate" min="0" max="80" step="10" value="0" oninput="$('simAuthGateVal').textContent=this.value+'%'; loadMonteCarlo();">
+            </div>
+            <div class="sim-control" style="display:flex; align-items:center; gap:10px; padding-top:8px;">
+              <input type="checkbox" id="simLevel2" onchange="loadMonteCarlo()" style="width:16px; height:16px; accent-color:var(--primary); cursor:pointer;">
+              <label for="simLevel2" style="font-size:12.5px; cursor:pointer;">Enable Level 2 / P2P Escalation (&ge; $1,500 claims)</label>
+            </div>
+          </div>
+        </div>
+
+        <div class="stats-grid" id="simKpis"></div>
+
+        <div class="panel" style="margin-bottom:18px;">
+          <h2 class="ac-h2">12-Week Cumulative Cashflow Confidence Bands <span class="stat-caption">P10 Conservative · P50 Median · P90 Optimistic</span></h2>
+          <div id="simChart" style="margin-top:12px;"></div>
+        </div>
+
+        <div class="panel">
+          <h2 class="ac-h2">Payer Friction &amp; Turnaround Scorecard <span class="stat-caption">ranked by denied exposure</span></h2>
+          <div id="simPayers" style="margin-top:12px;"></div>
         </div>
       </section>
 
@@ -432,12 +522,13 @@
       <div class="studio-body">
         <!-- Left Column: Triage Diagnosis, Payer Dispatch & Evidence Checklist -->
         <div>
-          <!-- Left column tabs: Triage vs Evidence Gap Radar -->
+          <!-- Left column tabs: Triage vs Evidence Gap Radar vs Policy & P2P Brief -->
           <div class="studio-tabs" role="tablist">
-            <button class="studio-tab active" id="tabBtnTriage" role="tab" onclick="switchStudioTab('triage')">🔍 Triage &amp; Checklist</button>
+            <button class="studio-tab active" id="tabBtnTriage" role="tab" onclick="switchStudioTab('triage')">🔍 Triage</button>
             <button class="studio-tab" id="tabBtnRadar" role="tab" onclick="switchStudioTab('radar')">
               📡 Evidence Radar <span class="tab-badge" id="tabRadarBadge" style="display: none;"></span>
             </button>
+            <button class="studio-tab" id="tabBtnPolicy" role="tab" onclick="switchStudioTab('policy')">⚖️ Policy &amp; P2P</button>
           </div>
 
           <div id="tabTriage">
@@ -545,6 +636,14 @@
             </div>
             <div id="radarResult"></div>
           </div>
+
+          <!-- Policy Knowledge Graph, Prompt-Pay Interest & P2P Brief (v3.0) -->
+          <div id="tabPolicy" style="display: none;">
+            <div class="studio-section-title"><span>⚖️</span> Policy Intelligence &amp; P2P Brief</div>
+            <div id="policyBriefContainer">
+              <p class="stat-caption">Loading CMS LCD/NCD policy match, statutory prompt-pay interest, and Physician Peer-to-Peer script…</p>
+            </div>
+          </div>
         </div>
 
         <!-- Right Column: Live Appeal Letter Studio -->
@@ -571,6 +670,7 @@
             <div style="display: flex; gap: 8px; flex-wrap: wrap;">
               <button class="btn btn-secondary btn-sm" onclick="copyModalLetter()">📋 Copy Letter</button>
               <button class="btn btn-secondary btn-sm" onclick="downloadModalLetter()">💾 Download TXT</button>
+              <button class="btn btn-secondary btn-sm" onclick="downloadSignedPacket()">🔐 PQC-Signed Packet</button>
               <button class="btn btn-secondary btn-sm" onclick="printModalLetter()">🖨 Print / PDF</button>
               <button class="btn btn-secondary btn-sm" onclick="saveEditedLetter()">💾 Save Edits</button>
             </div>
